@@ -73,6 +73,9 @@ def telegram(store,wake):
     def send(chat_id,text):
         api("sendMessage",{"chat_id":chat_id,"text":text[:3800],"reply_markup":{"keyboard":[["وضعیت","کیف پول"],["شروع","توقف"],["گزارش","تنظیمات"],["کسب‌وکار","درخواست پرداخت"],["ایجنت‌ها","مدل‌ها"]],"resize_keyboard":True}})
     offset=None
+    # Drop old queued commands on startup; never replay stale financial requests.
+    try: api("deleteWebhook",{"drop_pending_updates":True})
+    except Exception: return
     while True:
         try:
             args={"timeout":20,"allowed_updates":["message"]}
@@ -109,6 +112,12 @@ def telegram(store,wake):
                         kinds=("business","order","product") if t=="کسب‌وکار" else ("invoice","topup")
                         out=json.dumps([x for x in w.get("records",[]) if x["kind"] in kinds][:10],ensure_ascii=False)
                     elif t=="تنظیمات":out=json.dumps(public(),ensure_ascii=False,indent=2)+"\n/set PROVIDER_MODE alternate\n/set VIBI_MODEL model-id\n/set VIBI_INPUT_RATE 0.5\n/set VIBI_OUTPUT_RATE 1.0\n/set VIBI_API_KEY key\n/set DEEPSEEK_API_KEY key\nقیمت‌ها نمونه هستند؛ قیمت واقعی حساب را وارد کنید. برای کلیدها پنل وب امن‌تر است.\n/wallet BSC 0x...\n/wallet_refresh\n/api_refresh"
+                    elif t.startswith("/review "):
+                        _,id,decision=t.split();out=str(store.owner({"action":"module_review","id":int(id),"decision":decision}))
+                    elif t.startswith("/business "):
+                        _,id,status=t.split();out=str(store.owner({"action":"business_status","id":int(id),"status":status}))
+                    elif t.startswith("/order_status "):
+                        _,id,status=t.split();out=str(store.owner({"action":"customer_status","id":int(id),"status":status}))
                     elif t.startswith("/accept ") or t.startswith("/reject "):
                         a,id=t[1:].split();out=str(store.owner({"action":a,"id":int(id)}))
                     elif t.startswith("/invoice_issue "):
