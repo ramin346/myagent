@@ -58,7 +58,7 @@ class Store:
             modules.setup(c)
             c.execute('INSERT OR IGNORE INTO meta VALUES (?,?)',('mode',mode))
             if self.get(c,'mode')!=mode: raise ValueError('demo/live databases cannot be mixed')
-            for k,v in [('state','paused'),('cycles','0')]: c.execute('INSERT OR IGNORE INTO meta VALUES (?,?)',(k,v))
+            for k,v in [('state','paused'),('cycles','0'),('daily_limit',str(DAILY))]: c.execute('INSERT OR IGNORE INTO meta VALUES (?,?)',(k,v))
             if not c.execute('SELECT 1 FROM ledger LIMIT 1').fetchone(): self.entry(c,'birth',INITIAL,'one-time starting capital')
             if self.get(c,'state')=='running': self.set(c,'state','paused')
             # A crashed worker is not silently rerun.
@@ -72,6 +72,7 @@ class Store:
         finally: c.close()
     def get(self,c,k): return c.execute('SELECT v FROM meta WHERE k=?',(k,)).fetchone()[0]
     def set(self,c,k,v): c.execute('UPDATE meta SET v=? WHERE k=?',(str(v),k))
+    def daily_limit(self,c): return int(self.get(c,'daily_limit'))
     def entry(self,c,kind,amount,detail): return c.execute('INSERT INTO ledger(ts,kind,amount,detail) VALUES (?,?,?,?)',(now(),kind,amount,detail)).lastrowid
     def funds(self,c): return c.execute('SELECT COALESCE(SUM(amount),0) FROM ledger').fetchone()[0]
     def spend(self,c,today=False):
@@ -88,7 +89,7 @@ class Store:
         with self.db() as c:
             if self.state(c)!='running': raise Blocked('not running')
             if self.funds(c)<amount: raise Blocked('insufficient available budget')
-            if self.spend(c,True)+amount>DAILY: raise Blocked('daily API limit')
+            if self.spend(c,True)+amount>self.daily_limit(c): raise Blocked('daily API limit')
             if self.spend(c)+amount>API_TOTAL: raise Blocked('total API limit')
             return self.entry(c,kind,-amount,'reserved; uncertain requests remain charged conservatively')
     def settle(self,id,actual,detail):
@@ -109,7 +110,7 @@ class Store:
             self.event(c,'system',action); return self.state(c)
     def snapshot(self):
         with self.db() as c:
-            return dict(mode=self.mode,state=self.state(c),balance=self.funds(c),daily=self.spend(c,True),api=self.spend(c),cycles=int(self.get(c,'cycles')),
+            return dict(mode=self.mode,state=self.state(c),balance=self.funds(c),daily=self.spend(c,True),daily_limit=self.daily_limit(c),api=self.spend(c),api_limit=API_TOTAL,cycles=int(self.get(c,'cycles')),
                         journal=[dict(r) for r in c.execute('SELECT * FROM journal ORDER BY id DESC LIMIT 40')],
                         ledger=[dict(r) for r in c.execute('SELECT * FROM ledger ORDER BY id DESC LIMIT 40')],
                         jobs=[dict(r) for r in c.execute('SELECT * FROM jobs ORDER BY id DESC LIMIT 20')], workspace=modules.snapshot(c), settings=control.public())
@@ -124,7 +125,13 @@ class Store:
         if action in ('start','pause','close'): return self.control(action)
         with self.db() as c:
             if self.check_dead(c): raise Blocked('experiment closed')
-            if action in ('income','expense'):
+            if action=='budget_daily':
+                amount=dollars(data.get('amount'))
+                if amount>API_TOTAL: raise ValueError('daily limit cannot exceed lifetime API cap ($3)')
+                self.set(c,'daily_limit',amount)
+                if self.spend(c,True)>=amount and self.state(c)=='running': self.set(c,'state','paused')
+                self.event(c,'owner','Daily API budget changed',usd(amount))
+            elif action in ('income','expense'):
                 value=dollars(data.get('amount')); detail=clean(data.get('detail'),500)
                 if not detail: raise ValueError('evidence/reference required')
                 if action=='expense' and value>self.funds(c): raise ValueError('expense exceeds balance')
@@ -226,7 +233,7 @@ class Engine:
                 job=c.execute("SELECT * FROM jobs WHERE status='queued' ORDER BY id LIMIT 1").fetchone()
                 if job: c.execute("UPDATE jobs SET status='running' WHERE id=?",(job['id'],))
                 rows=[dict(r) for r in c.execute('SELECT kind,title,summary,substr(content,1,800) AS content,status FROM journal ORDER BY id DESC LIMIT 7')]
-                context={'mode':self.s.mode,'balance_usd':usd(self.s.funds(c)),'daily_api_remaining':usd(max(0,DAILY-self.s.spend(c,True))),'cycle':count+1,'recent_records':rows}
+                context={'mode':self.s.mode,'balance_usd':usd(self.s.funds(c)),'daily_api_remaining':usd(max(0,self.s.daily_limit(c)-self.s.spend(c,True))),'cycle':count+1,'recent_records':rows}
                 context.update(modules.context(c))
             if job:
                 r=self.chat([{'role':'system','content':SPECIALIST},{'role':'user','content':job['task'][:2200]}]); r['action']='note'
