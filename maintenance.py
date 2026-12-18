@@ -58,6 +58,10 @@ def install(store,engine,expected,step):
     """Explicit human approval only; stage and test exact commit, never agent-selected code."""
     if not re.fullmatch("[0-9a-f]{40}",expected):raise ValueError("invalid release")
     if not os.environ.get("INVOCATION_ID"):raise RuntimeError("Run GENESIS as a systemd service first")
+    svc=subprocess.run(["systemctl","show","genesis.service","-p","MainPID","-p","Restart"],capture_output=True,text=True,timeout=10)
+    props=dict(line.split("=",1) for line in svc.stdout.splitlines() if "=" in line)
+    if svc.returncode or props.get("MainPID")!=str(os.getpid()) or props.get("Restart") not in ("always","on-success"):
+        raise RuntimeError("genesis.service must be the current process and Restart=always")
     step(10,"بررسی نسخه و تغییرات محلی")
     head,remote=candidate()
     if remote!=expected:raise RuntimeError("نسخه تغییر کرده؛ دوباره بررسی کنید")
@@ -67,6 +71,8 @@ def install(store,engine,expected,step):
     git("fetch","--no-tags",REMOTE,"refs/heads/main")
     if git("rev-parse","FETCH_HEAD")!=expected:raise RuntimeError("Release changed during fetch")
     git("merge-base","--is-ancestor",head,expected)
+    if git("ls-tree","--name-only",expected,".env","data"):
+        raise RuntimeError("Release unexpectedly tracks private configuration or data")
     step(30,"دریافت نسخه انجام شد؛ توقف چرخه")
     store.control("pause")
     if not engine.lock.acquire(timeout=120):raise RuntimeError("Current cycle has not finished")
