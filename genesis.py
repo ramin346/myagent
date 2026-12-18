@@ -7,6 +7,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError
+import modules
 
 ROOT = Path(__file__).resolve().parent
 # All accounting is integer microdollars. Conservative peak rates, no cache discount.
@@ -40,7 +41,7 @@ def parse(raw):
     o=json.loads(raw)
     if not isinstance(o,dict): raise ValueError('expected object')
     a=clean(o.get('action'),20)
-    if a not in {'search','draft','specialist','review','note','idle'}: raise ValueError('invalid action')
+    if a not in ({'search','draft','specialist','review','note','idle'} | modules.ACTIONS): raise ValueError('invalid action')
     return dict(action=a,title=clean(o.get('title'),120),summary=clean(o.get('summary'),600),content=clean(o.get('content'),6500))
 
 class Store:
@@ -52,6 +53,7 @@ class Store:
             CREATE TABLE IF NOT EXISTS journal(id INTEGER PRIMARY KEY, ts TEXT, kind TEXT, title TEXT, summary TEXT, content TEXT, status TEXT);
             CREATE TABLE IF NOT EXISTS jobs(id INTEGER PRIMARY KEY, ts TEXT, task TEXT, status TEXT);
             ''')
+            modules.setup(c)
             c.execute('INSERT OR IGNORE INTO meta VALUES (?,?)',('mode',mode))
             if self.get(c,'mode')!=mode: raise ValueError('demo/live databases cannot be mixed')
             for k,v in [('state','paused'),('cycles','0')]: c.execute('INSERT OR IGNORE INTO meta VALUES (?,?)',(k,v))
@@ -108,9 +110,10 @@ class Store:
             return dict(mode=self.mode,state=self.state(c),balance=self.funds(c),daily=self.spend(c,True),api=self.spend(c),cycles=int(self.get(c,'cycles')),
                         journal=[dict(r) for r in c.execute('SELECT * FROM journal ORDER BY id DESC LIMIT 40')],
                         ledger=[dict(r) for r in c.execute('SELECT * FROM ledger ORDER BY id DESC LIMIT 40')],
-                        jobs=[dict(r) for r in c.execute('SELECT * FROM jobs ORDER BY id DESC LIMIT 20')])
+                        jobs=[dict(r) for r in c.execute('SELECT * FROM jobs ORDER BY id DESC LIMIT 20')], workspace=modules.snapshot(c))
     def owner(self,data):
         action=data.get('action')
+        if action in modules.OWNER_ACTIONS: return modules.owner(self,data,os.getenv('DEEPSEEK_API_KEY',''))
         if action in ('start','pause','close'): return self.control(action)
         with self.db() as c:
             if self.check_dead(c): raise Blocked('experiment closed')
@@ -154,9 +157,18 @@ class DemoProvider:
     def chat(self,messages):
         self.i+=1
         if messages[0]['content']==SPECIALIST: a='note'; title='آزمایش تخصصی'; content='این فقط خروجی آزمایشی است.'
-        elif self.i%4==1: a='search'; title='جست‌وجوی آزمایشی'; content='public market demand research demo'
-        elif self.i%4==2: a='draft'; title='پیش‌نویس آزمایشی'; content='نمونه محصول آزمایشی؛ فروش واقعی انجام نشده است.'
-        elif self.i%4==3: a='specialist'; title='تحلیل آزمایشی'; content='ارزیابی شواهد و هزینه آزمایش فرضی.'
+        elif self.i%13==1: a='search'; title='جست‌وجوی آزمایشی'; content='public market demand research demo'
+        elif self.i%13==2: a='draft'; title='پیش‌نویس آزمایشی'; content='نمونه محصول آزمایشی؛ فروش واقعی انجام نشده است.'
+        elif self.i%13==3: a='specialist'; title='تحلیل آزمایشی'; content='ارزیابی شواهد و هزینه آزمایش فرضی.'
+        elif self.i%13==5: a='website'; title='پیش‌نمایش آزمایشی'; content=json.dumps({'headline':'Demo','description':'Synthetic example','offer':'Not for sale'})
+        elif self.i%13==6: a='product'; title='محصول آزمایشی'; content='Synthetic product draft'
+        elif self.i%13==7: a='skill'; title='قابلیت آزمایشی'; content='Specification only'
+        elif self.i%13==8: a='business'; title='فرضیه آزمایشی'; content='Synthetic business hypothesis'
+        elif self.i%13==9: a='experience'; title='تجربه آزمایشی'; content='Synthetic lesson'
+        elif self.i%13==10: a='customer'; title='پاسخ آزمایشی'; content='Synthetic reply, not sent'
+        elif self.i%13==11: a='invoice'; title='فاکتور آزمایشی'; content=json.dumps({'amount':'1.00','description':'Demo only'})
+        elif self.i%13==12: a='topup'; title='شارژ آزمایشی'; content=json.dumps({'amount':'0.50','reason':'Demo only'})
+        elif self.i%13==0: a='sleep'; title='خواب آزمایشی'; content='Demo pause'
         else: a='review'; title='درخواست بررسی نمونه'; content='مالک باید این پیشنهاد آزمایشی را بررسی کند.'
         return {'choices':[{'message':{'content':json.dumps(dict(action=a,title=title,summary='حالت آزمایشی؛ هیچ فعالیت واقعی انجام نشده',content=content),ensure_ascii=False)}}],'usage':{'prompt_tokens':1000,'completion_tokens':200}}
     def search(self,q): return {'results':[{'title':'Synthetic demo result','url':'https://example.com','summary':'Not real research evidence.'}]}
@@ -190,6 +202,11 @@ class Engine:
         try:
             with self.s.db() as c:
                 if self.s.state(c)!='running': return 'paused'
+                reason=modules.pause_reason(c,self.s)
+                if reason:
+                    modules.save(c,'sleep',{'reason':reason,'at':now()})
+                    self.s.set(c,'state','paused'); self.s.event(c,'system','Economic sleep',reason)
+                    return 'paused: '+reason
                 count=int(self.s.get(c,'cycles'))
                 if count>=MAX_CYCLES: self.s.set(c,'state','paused'); return 'lifetime cycle limit'
                 self.s.set(c,'cycles',count+1)
@@ -197,12 +214,13 @@ class Engine:
                 if job: c.execute("UPDATE jobs SET status='running' WHERE id=?",(job['id'],))
                 rows=[dict(r) for r in c.execute('SELECT kind,title,summary,substr(content,1,800) AS content,status FROM journal ORDER BY id DESC LIMIT 7')]
                 context={'mode':self.s.mode,'balance_usd':usd(self.s.funds(c)),'daily_api_remaining':usd(max(0,DAILY-self.s.spend(c,True))),'cycle':count+1,'recent_records':rows}
+                context.update(modules.context(c))
             if job:
                 r=self.chat([{'role':'system','content':SPECIALIST},{'role':'user','content':job['task'][:2200]}]); r['action']='note'
             else:
                 # Drop oldest context to keep request cost and memory bounded.
-                while len(json.dumps(context,ensure_ascii=False).encode())>11000 and context['recent_records']: context['recent_records'].pop()
-                r=self.chat([{'role':'system','content':SYSTEM},{'role':'user','content':json.dumps(context,ensure_ascii=False)}])
+                while len(json.dumps(context,ensure_ascii=False).encode())>8500 and context['recent_records']: context['recent_records'].pop()
+                r=self.chat([{'role':'system','content':SYSTEM+modules.GUIDE},{'role':'user','content':json.dumps(context,ensure_ascii=False)}])
             action=r['action']; result=None
             if action=='search':
                 if not r['content']: raise ValueError('empty query')
@@ -214,10 +232,14 @@ class Engine:
                 if action=='draft' and c.execute("SELECT COUNT(*) FROM journal WHERE kind='draft'").fetchone()[0]>=MAX_DRAFTS: raise Blocked('draft limit')
                 if action=='specialist' and c.execute("SELECT COUNT(*) FROM journal WHERE kind='specialist' AND status='pending'").fetchone()[0]>=2: raise Blocked('pending specialist limit')
                 status='pending' if action in ('draft','review','specialist') else 'recorded'
-                self.s.event(c,action,r['title'],r['summary'],r['content'],status)
+                if action in modules.ACTIONS:
+                    record_id=modules.model_action(c,r)
+                    self.s.event(c,action,r['title'],r['summary'],'Workspace record #'+str(record_id),'recorded')
+                else:
+                    self.s.event(c,action,r['title'],r['summary'],r['content'],status)
                 if result is not None: self.s.event(c,'research','Public search results',r['content'][:300],result)
                 if job: c.execute("UPDATE jobs SET status='done' WHERE id=?",(job['id'],))
-                if action in ('idle','review'): self.s.set(c,'state','paused')
+                if action in ('idle','review','sleep'): self.s.set(c,'state','paused')
             return action
         except Exception as e:
             with self.s.db() as c:
