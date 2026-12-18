@@ -196,7 +196,7 @@ class Engine:
                 job=c.execute("SELECT * FROM jobs WHERE status='queued' ORDER BY id LIMIT 1").fetchone()
                 if job: c.execute("UPDATE jobs SET status='running' WHERE id=?",(job['id'],))
                 rows=[dict(r) for r in c.execute('SELECT kind,title,summary,substr(content,1,800) AS content,status FROM journal ORDER BY id DESC LIMIT 7')]
-                context={'mode':self.s.mode,'balance_usd':usd(self.s.funds(c)),'daily_api_remaining':usd(max(0,DAILY-self.spend(c,True))),'cycle':count+1,'recent_records':rows}
+                context={'mode':self.s.mode,'balance_usd':usd(self.s.funds(c)),'daily_api_remaining':usd(max(0,DAILY-self.s.spend(c,True))),'cycle':count+1,'recent_records':rows}
             if job:
                 r=self.chat([{'role':'system','content':SPECIALIST},{'role':'user','content':job['task'][:2200]}]); r['action']='note'
             else:
