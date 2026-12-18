@@ -8,6 +8,8 @@ from pathlib import Path
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError
 import modules
+import control
+from decimal import ROUND_CEILING
 
 ROOT = Path(__file__).resolve().parent
 # All accounting is integer microdollars. Conservative peak rates, no cache discount.
@@ -110,10 +112,15 @@ class Store:
             return dict(mode=self.mode,state=self.state(c),balance=self.funds(c),daily=self.spend(c,True),api=self.spend(c),cycles=int(self.get(c,'cycles')),
                         journal=[dict(r) for r in c.execute('SELECT * FROM journal ORDER BY id DESC LIMIT 40')],
                         ledger=[dict(r) for r in c.execute('SELECT * FROM ledger ORDER BY id DESC LIMIT 40')],
-                        jobs=[dict(r) for r in c.execute('SELECT * FROM jobs ORDER BY id DESC LIMIT 20')], workspace=modules.snapshot(c))
+                        jobs=[dict(r) for r in c.execute('SELECT * FROM jobs ORDER BY id DESC LIMIT 20')], workspace=modules.snapshot(c), settings=control.public())
     def owner(self,data):
         action=data.get('action')
-        if action in modules.OWNER_ACTIONS: return modules.owner(self,data,os.getenv('DEEPSEEK_API_KEY',''))
+        if action=='setting':
+            control.change(data['key'],data['value']); return 'ok'
+        if action=='models':
+            if self.mode!='live': raise ValueError('disabled in demo')
+            return control.models()
+        if action in modules.OWNER_ACTIONS: return modules.owner(self,data,control.settings()['DEEPSEEK_API_KEY'])
         if action in ('start','pause','close'): return self.control(action)
         with self.db() as c:
             if self.check_dead(c): raise Blocked('experiment closed')
@@ -179,15 +186,21 @@ class Engine:
         size=len(json.dumps(messages,ensure_ascii=False).encode())
         if size>MAX_INPUT_BYTES: raise Blocked('input too large')
         # UTF-8 bytes + framing margin as a conservative local token estimate.
-        cap=((size+512)*3+MAX_OUT*12+9)//10
+        route=None
+        if self.s.mode=='live' and isinstance(self.p,Provider):
+            with self.s.db() as c: index=int(self.s.get(c,'cycles'))
+            route=control.route(index)
+        ir,orr=route[3:] if route else (Decimal('0.30'),Decimal('1.20'))
+        cap=int(((size+512)*ir+MAX_OUT*orr).to_integral_value(rounding=ROUND_CEILING))
         rid=self.s.reserve('api',cap)
-        out=self.p.chat(messages)
+        out=control.chat(route,messages,MAX_OUT) if route else self.p.chat(messages)
         u=out.get('usage',{}); inp=u.get('prompt_tokens'); op=u.get('completion_tokens')
         if type(inp) is not int or type(op) is not int or min(inp,op)<0: raise ValueError('missing valid token usage')
-        charge=(inp*3+op*12+9)//10
+        charge=int((inp*ir+op*orr).to_integral_value(rounding=ROUND_CEILING))
         self.s.settle(rid,charge,f'conservative peak estimate: {inp} input / {op} output tokens')
         return parse(out['choices'][0]['message']['content'])
     def search(self,q):
+        if self.s.mode=='live' and isinstance(self.p,Provider): self.p.key=control.settings()['DEEPSEEK_API_KEY']
         rid=self.s.reserve('search',SEARCH_COST); response=self.p.search(clean(q,350))
         hits=response.get('results');
         if not isinstance(hits,list): raise ValueError('bad search response')
@@ -280,6 +293,7 @@ def serve(store,engine,port,token,interval):
             except Exception: pass
             wake.wait(interval); wake.clear()
     server=ThreadingHTTPServer(('127.0.0.1',port),Handler)
+    if store.mode=='live': threading.Thread(target=control.telegram,args=(store,wake),daemon=True).start()
     threading.Thread(target=loop,daemon=True).start()
     print(f'GENESIS {store.mode} | http://127.0.0.1:{port} | paused by default',flush=True)
     server.serve_forever()
@@ -288,7 +302,7 @@ def serve(store,engine,port,token,interval):
 def main():
     p=argparse.ArgumentParser(); p.add_argument('--live',action='store_true'); p.add_argument('--port',type=int,default=8765); p.add_argument('--interval',type=int,default=600); p.add_argument('--data',default=str(ROOT/'data')); args=p.parse_args()
     mode='live' if args.live else 'demo'; key=os.getenv('DEEPSEEK_API_KEY',''); token=os.getenv('GENESIS_ADMIN_TOKEN','')
-    if args.live and not key: p.error('Set DEEPSEEK_API_KEY first')
+    if args.live and not (control.settings()['DEEPSEEK_API_KEY'] or control.settings()['VIBI_API_KEY']): print('Configure API in owner dashboard or Telegram before starting.')
     if len(token)<24: p.error('Set GENESIS_ADMIN_TOKEN to a random secret of at least 24 characters')
     os.umask(0o077); folder=Path(args.data); folder.mkdir(parents=True,exist_ok=True)
     # One process per ledger on Linux.
