@@ -48,7 +48,7 @@ def parse(raw):
 
 class Store:
     def __init__(self,path,mode):
-        self.path=str(path); self.mode=mode
+        self.path=str(path); self.mode=mode; self.activity={'phase':'waiting','at':now(),'detail':'Service started; waiting for owner'}
         with self.db() as c:
             c.executescript('''CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY,v TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS ledger(id INTEGER PRIMARY KEY, ts TEXT, kind TEXT, amount INTEGER, detail TEXT);
@@ -58,7 +58,7 @@ class Store:
             modules.setup(c)
             c.execute('INSERT OR IGNORE INTO meta VALUES (?,?)',('mode',mode))
             if self.get(c,'mode')!=mode: raise ValueError('demo/live databases cannot be mixed')
-            for k,v in [('state','paused'),('cycles','0'),('daily_limit',str(DAILY))]: c.execute('INSERT OR IGNORE INTO meta VALUES (?,?)',(k,v))
+            for k,v in [('state','paused'),('cycles','0'),('daily_limit',str(DAILY)),('api_limit',str(API_TOTAL))]: c.execute('INSERT OR IGNORE INTO meta VALUES (?,?)',(k,v))
             if not c.execute('SELECT 1 FROM ledger LIMIT 1').fetchone(): self.entry(c,'birth',INITIAL,'one-time starting capital')
             if self.get(c,'state')=='running': self.set(c,'state','paused')
             # A crashed worker is not silently rerun.
@@ -73,6 +73,9 @@ class Store:
     def get(self,c,k): return c.execute('SELECT v FROM meta WHERE k=?',(k,)).fetchone()[0]
     def set(self,c,k,v): c.execute('UPDATE meta SET v=? WHERE k=?',(str(v),k))
     def daily_limit(self,c): return int(self.get(c,'daily_limit'))
+    def api_limit(self,c): return int(self.get(c,'api_limit'))
+    def progress(self,phase,detail=''):
+        self.activity={'phase':phase,'at':now(),'detail':str(detail)[:350]}
     def entry(self,c,kind,amount,detail): return c.execute('INSERT INTO ledger(ts,kind,amount,detail) VALUES (?,?,?,?)',(now(),kind,amount,detail)).lastrowid
     def funds(self,c): return c.execute('SELECT COALESCE(SUM(amount),0) FROM ledger').fetchone()[0]
     def spend(self,c,today=False):
@@ -90,7 +93,7 @@ class Store:
             if self.state(c)!='running': raise Blocked('not running')
             if self.funds(c)<amount: raise Blocked('insufficient available budget')
             if self.spend(c,True)+amount>self.daily_limit(c): raise Blocked('daily API limit')
-            if self.spend(c)+amount>API_TOTAL: raise Blocked('total API limit')
+            if self.spend(c)+amount>self.api_limit(c): raise Blocked('total API limit')
             return self.entry(c,kind,-amount,'reserved; uncertain requests remain charged conservatively')
     def settle(self,id,actual,detail):
         with self.db() as c:
@@ -110,7 +113,7 @@ class Store:
             self.event(c,'system',action); return self.state(c)
     def snapshot(self):
         with self.db() as c:
-            return dict(mode=self.mode,state=self.state(c),balance=self.funds(c),daily=self.spend(c,True),daily_limit=self.daily_limit(c),api=self.spend(c),api_limit=API_TOTAL,cycles=int(self.get(c,'cycles')),
+            return dict(mode=self.mode,state=self.state(c),balance=self.funds(c),daily=self.spend(c,True),daily_limit=self.daily_limit(c),api=self.spend(c),api_limit=self.api_limit(c),activity=dict(self.activity),cycles=int(self.get(c,'cycles')),
                         journal=[dict(r) for r in c.execute('SELECT * FROM journal ORDER BY id DESC LIMIT 40')],
                         ledger=[dict(r) for r in c.execute('SELECT * FROM ledger ORDER BY id DESC LIMIT 40')],
                         jobs=[dict(r) for r in c.execute('SELECT * FROM jobs ORDER BY id DESC LIMIT 20')], workspace=modules.snapshot(c), settings=control.public())
@@ -125,12 +128,13 @@ class Store:
         if action in ('start','pause','close'): return self.control(action)
         with self.db() as c:
             if self.check_dead(c): raise Blocked('experiment closed')
-            if action=='budget_daily':
+            if action in ('budget_daily','budget_total'):
                 amount=dollars(data.get('amount'))
-                if amount>API_TOTAL: raise ValueError('daily limit cannot exceed lifetime API cap ($3)')
-                self.set(c,'daily_limit',amount)
-                if self.spend(c,True)>=amount and self.state(c)=='running': self.set(c,'state','paused')
-                self.event(c,'owner','Daily API budget changed',usd(amount))
+                key='daily_limit' if action=='budget_daily' else 'api_limit'
+                self.set(c,key,amount)
+                used=self.spend(c,action=='budget_daily')
+                if used>=amount and self.state(c)=='running': self.set(c,'state','paused')
+                self.event(c,'owner',key+' changed',usd(amount))
             elif action in ('income','expense'):
                 value=dollars(data.get('amount')); detail=clean(data.get('detail'),500)
                 if not detail: raise ValueError('evidence/reference required')
@@ -200,7 +204,9 @@ class Engine:
         ir,orr=route[3:] if route else (Decimal('0.30'),Decimal('1.20'))
         cap=int(((size+512)*ir+MAX_OUT*orr).to_integral_value(rounding=ROUND_CEILING))
         rid=self.s.reserve('api',cap)
+        self.s.progress('api', (route[0]+' / '+route[2]) if route else 'demo or test provider')
         out=control.chat(route,messages,MAX_OUT) if route else self.p.chat(messages)
+        self.s.progress('processing','Validating model response and usage')
         u=out.get('usage',{}); inp=u.get('prompt_tokens'); op=u.get('completion_tokens')
         if type(inp) is not int or type(op) is not int or min(inp,op)<0: raise ValueError('missing valid token usage')
         charge=int((inp*ir+op*orr).to_integral_value(rounding=ROUND_CEILING))
@@ -208,6 +214,7 @@ class Engine:
         return parse(out['choices'][0]['message']['content'])
     def search(self,q):
         if self.s.mode=='live' and isinstance(self.p,Provider): self.p.key=control.settings()['DEEPSEEK_API_KEY']
+        self.s.progress('search',clean(q,350))
         rid=self.s.reserve('search',SEARCH_COST); response=self.p.search(clean(q,350))
         hits=response.get('results');
         if not isinstance(hits,list): raise ValueError('bad search response')
@@ -219,6 +226,7 @@ class Engine:
     def cycle(self):
         if not self.lock.acquire(False): return 'busy'
         job=None
+        self.s.progress('checking','Checking state and budgets')
         try:
             with self.s.db() as c:
                 if self.s.state(c)!='running': return 'paused'
@@ -242,6 +250,7 @@ class Engine:
                 while len(json.dumps(context,ensure_ascii=False).encode())>8500 and context['recent_records']: context['recent_records'].pop()
                 r=self.chat([{'role':'system','content':SYSTEM+modules.GUIDE},{'role':'user','content':json.dumps(context,ensure_ascii=False)}])
             action=r['action']; result=None
+            self.s.progress('processing',action+' | '+r['title'])
             if action=='search':
                 if not r['content']: raise ValueError('empty query')
                 result=self.search(r['content'])
@@ -260,14 +269,18 @@ class Engine:
                 if result is not None: self.s.event(c,'research','Public search results',r['content'][:300],result)
                 if job: c.execute("UPDATE jobs SET status='done' WHERE id=?",(job['id'],))
                 if action in ('idle','review','sleep'): self.s.set(c,'state','paused')
+            self.s.progress('completed',action+' | '+r['title'])
             return action
         except Exception as e:
             with self.s.db() as c:
                 if self.s.state(c)!='closed': self.s.set(c,'state','paused')
                 if job: c.execute("UPDATE jobs SET status='interrupted' WHERE id=?",(job['id'],))
                 self.s.event(c,'system','Cycle paused',str(e)[:200])
+            self.s.progress('error','Cycle paused; see journal for details')
             return 'paused: '+str(e)[:150]
-        finally: self.lock.release()
+        finally:
+            if self.s.activity['phase'] not in ('completed','error'): self.s.progress('waiting','No active operation; see state and journal')
+            self.lock.release()
 
 
 def serve(store,engine,port,token,interval):
@@ -279,7 +292,7 @@ def serve(store,engine,port,token,interval):
             self.send_response(status); self.send_header('Content-Type',ctype); self.send_header('Content-Length',str(len(body))); self.send_header('Cache-Control','no-store'); self.send_header('X-Content-Type-Options','nosniff'); self.send_header('X-Frame-Options','DENY'); self.send_header('Content-Security-Policy',"default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'"); self.end_headers(); self.wfile.write(body)
         def auth(self): return hmac.compare_digest(self.headers.get('X-Genesis-Token',''),token)
         def do_GET(self):
-            if self.path=='/': return self.reply(200,(ROOT/'dashboard.html').read_bytes(),'text/html; charset=utf-8')
+            if self.path in ('/','/status','/status/'): return self.reply(200,(ROOT/'dashboard.html').read_bytes(),'text/html; charset=utf-8')
             if not self.auth(): return self.reply(401,{'error':'unauthorized'})
             if self.path=='/api/state': return self.reply(200,store.snapshot())
             return self.reply(404,{'error':'not found'})
