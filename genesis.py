@@ -342,7 +342,7 @@ def serve(store,engine,port,token,interval):
             except Exception: pass
             wake.wait(interval); wake.clear()
     server=ThreadingHTTPServer(('127.0.0.1',port),Handler)
-    if store.mode=='live': threading.Thread(target=control.telegram,args=(store,wake),daemon=True).start()
+    if store.mode=='live': threading.Thread(target=control.telegram,args=(store,wake,engine),daemon=True).start()
     threading.Thread(target=loop,daemon=True).start()
     print(f'GENESIS {store.mode} | http://127.0.0.1:{port} | paused by default',flush=True)
     server.serve_forever()
