@@ -175,7 +175,7 @@ def snapshot(c):
 def context(c):
     rows=c.execute("SELECT id,kind,title,status,substr(body,1,400) AS excerpt FROM module_records ORDER BY id DESC LIMIT 5")
     memory=c.execute("SELECT id,title,substr(body,1,500) AS excerpt FROM module_records WHERE kind='experience' ORDER BY id DESC LIMIT 3")
-    return {"workspace":[dict(x) for x in rows],"lessons":[dict(x) for x in memory],"wallet_configured":bool(cfg(c,"wallet")),"public_wallet_balance_snapshot":cfg(c,"wallet_balance"),"provider_balance":cfg(c,"api_balance"),"price_count":len(cfg(c,"prices",[]))}
+    return {"workspace":[dict(x) for x in rows],"lessons":[dict(x) for x in memory],"wallet_configured":bool(cfg(c,"wallet")),"payment_destination":{"address":cfg(c,"wallet"),"network":cfg(c,"wallet_network","BASE")},"payment_policy":"Use only the registered public address in owner-reviewed customer payment drafts; no direct outreach.","public_wallet_balance_snapshot":cfg(c,"wallet_balance"),"provider_balance":cfg(c,"api_balance"),"price_count":len(cfg(c,"prices",[]))}
 
 def prices(text):
     if len(text)>12000: raise ValueError("price input too large")
@@ -293,7 +293,7 @@ def owner(store,data,key):
 def pause_reason(c,store):
     if store.funds(c)<=100000: return "Available ledger funds at or below $0.10; review required"
     if store.spend(c)>=2995000: return "Lifetime API limit nearly reached"
-    if store.spend(c,True)>=45000: return "Daily API budget nearly exhausted"
+    if store.spend(c,True)>=store.daily_limit(c): return "Daily API budget nearly exhausted"
     info=cfg(c,"api_balance")
-    if info and info.get("available") is False: return "Provider reported insufficient API credit; refresh after owner review"
+    if __import__("control").settings().get("PROVIDER_MODE") not in ("vibi","alternate") and info and info.get("available") is False: return "Provider reported insufficient API credit; refresh after owner review"
     return None
