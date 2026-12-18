@@ -70,26 +70,64 @@ def telegram(store,wake):
     d=settings();token=d["TELEGRAM_BOT_TOKEN"];admin=d["TELEGRAM_ADMIN_ID"]
     if not token or not admin:return
     def api(method,data):return call("https://api.telegram.org/bot"+token+"/"+method,None,data,35)
-    def send(chat_id,text):
-        api("sendMessage",{"chat_id":chat_id,"text":text[:3800],"reply_markup":{"keyboard":[["وضعیت","کیف پول"],["شروع","توقف"],["گزارش","تنظیمات"],["کسب‌وکار","درخواست پرداخت"],["ایجنت‌ها","مدل‌ها"]],"resize_keyboard":True}})
+    pending=None
+    def send(chat_id,text,rows=None):
+        rows=rows or [[("📊 وضعیت","وضعیت"),("💰 کیف پول","کیف پول")],[("▶️ شروع","شروع"),("⏸ توقف","توقف")],[("📜 گزارش","گزارش"),("⚙️ تنظیمات","تنظیمات")],[("🏢 کسب‌وکار","کسب‌وکار"),("💳 پرداخت","درخواست پرداخت")],[("👥 ایجنت‌ها","ایجنت‌ها"),("🤖 مدل‌ها","مدل‌ها")],[("🛠 مهارت‌ها","مهارت‌ها"),("📈 بک‌تست","بک‌تست")],[("🔄 بررسی آپدیت","/update"),("🌐 پنل وب","وب")]]
+        return api("sendMessage",{"chat_id":chat_id,"text":text[:3800],"reply_markup":{"inline_keyboard":[[{"text":label,"callback_data":value} for label,value in row] for row in rows]}})
+    def settings_menu(chat_id):
+        return send(chat_id,"تنظیمات GENESIS — کلیدها نمایش داده نمی‌شوند. برای کلیدهای حساس پنل وب از تونل SSH امن‌تر است.",[[("DeepSeek API","cfg:DEEPSEEK_API_KEY"),("Vibi API","cfg:VIBI_API_KEY")],[("مدل Vibi","cfg:VIBI_MODEL")],[("نرخ ورودی","cfg:VIBI_INPUT_RATE"),("نرخ خروجی","cfg:VIBI_OUTPUT_RATE")],[("DeepSeek","mode:deepseek"),("Vibi","mode:vibi"),("هر دو نوبتی","mode:alternate")],[("USDT BEP20","wallet:BSC"),("USDC Base","wallet:BASE")],[("بازگشت","/start")]])
     offset=None
     # Drop old queued commands on startup; never replay stale financial requests.
     try: api("deleteWebhook",{"drop_pending_updates":True})
     except Exception: return
     while True:
         try:
-            args={"timeout":20,"allowed_updates":["message"]}
+            args={"timeout":20,"allowed_updates":["message","callback_query"]}
             if offset is not None:args["offset"]=offset
             r=api("getUpdates",args)
             for u in r.get("result",[]):
                 offset=u["update_id"]+1
-                m=u.get("message",{});ch=m.get("chat",{});uid=str(m.get("from",{}).get("id",""))
+                cb=u.get("callback_query");m=cb.get("message",{}) if cb else u.get("message",{});ch=m.get("chat",{});uid=str((cb if cb else m).get("from",{}).get("id",""))
                 if ch.get("type")!="private" or uid!=admin or str(ch.get("id"))!=admin:continue
-                t=m.get("text","").strip()
+                if cb: api("answerCallbackQuery",{"callback_query_id":cb["id"]})
+                t=(cb.get("data","") if cb else m.get("text","")).strip()
                 if not t:continue
                 try:
                     s=store.snapshot();w=s.get("workspace",{})
-                    if t in ("شروع","/run","توقف","/pause"):
+                    if t=="/start": pending=None
+                    if t=="تنظیمات": pending=None;settings_menu(ch["id"]);continue
+                    if t.startswith("cfg:"):
+                        k=t[4:]
+                        if k not in FIELDS-{"TELEGRAM_ADMIN_ID","TELEGRAM_BOT_TOKEN"}:raise ValueError("invalid field")
+                        pending=("setting",k);send(ch["id"],"مقدار "+k+" را ارسال کنید.",[[("لغو","/start")]]);continue
+                    if t.startswith("wallet:"):
+                        net=t[7:]
+                        if net not in ("BASE","BSC"):raise ValueError("invalid network")
+                        pending=("wallet",net);send(ch["id"],"آدرس عمومی کیف پول را ارسال کنید؛ نه کلید خصوصی.",[[("لغو","/start")]]);continue
+                    if not cb and pending and not t.startswith("/"):
+                        kind,value=pending;pending=None
+                        if kind=="setting":
+                            if value.endswith("_KEY"):
+                                try:api("deleteMessage",{"chat_id":ch["id"],"message_id":m["message_id"]})
+                                except Exception:pass
+                            change(value,t)
+                        else:store.owner({"action":"wallet_set","network":value,"address":t})
+                        send(ch["id"],"تنظیم ذخیره شد.");continue
+                    if t.startswith("mode:"):change("PROVIDER_MODE",t[5:]);out="حالت مدل ذخیره شد."
+                    elif t=="وب":out="پنل وب: http://127.0.0.1:8765 از طریق تونل SSH"
+                    elif t in ("مهارت‌ها","بک‌تست"):out=json.dumps([x for x in w.get("records",[]) if x["kind"]==("skill" if t=="مهارت‌ها" else "backtest")][:10],ensure_ascii=False)
+                    elif t=="/update":
+                        import subprocess
+                        def check(args):
+                            return subprocess.check_output(["git","-C",str(ROOT)]+args,timeout=45,text=True,stderr=subprocess.DEVNULL).strip()
+                        progress=send(ch["id"],"بررسی نسخه: ۰٪")
+                        mid=progress["result"]["message_id"]
+                        def step(p,label):api("editMessageText",{"chat_id":ch["id"],"message_id":mid,"text":str(p)+"% | "+label})
+                        step(25,"بررسی نسخه نصب شده");head=check(["rev-parse","HEAD"])
+                        step(50,"بررسی نسخه منتشرشده");remote=check(["ls-remote","https://github.com/ramin346/myagent.git","refs/heads/main"]).split()[0]
+                        step(100,"بررسی کامل شد")
+                        out="نسخه به‌روز است." if head==remote else "نسخه جدید موجود است. برای نصب امن توسط مالک روی سرور: git pull --ff-only سپس python3 -m unittest -v و راه‌اندازی مجدد. نصب خودکار فعال نیست."
+                    elif t in ("شروع","/run","توقف","/pause"):
                         a="start" if t in ("شروع","/run") else "pause";out=str(store.owner({"action":a}))
                         if a=="start":wake.set()
                     elif t.startswith("/set "):
