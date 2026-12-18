@@ -74,7 +74,7 @@ def telegram(store,wake):
     def api(method,data):return call("https://api.telegram.org/bot"+token+"/"+method,None,data,35)
     pending=None
     def send(chat_id,text,rows=None):
-        rows=rows or [[("📊 وضعیت","وضعیت"),("💰 کیف پول","کیف پول")],[("▶️ شروع","شروع"),("⏸ توقف","توقف")],[("📜 گزارش","گزارش"),("⚙️ تنظیمات","تنظیمات")],[("🏢 کسب‌وکار","کسب‌وکار"),("💳 پرداخت","درخواست پرداخت")],[("👥 ایجنت‌ها","ایجنت‌ها"),("🤖 مدل‌ها","مدل‌ها")],[("🛠 مهارت‌ها","مهارت‌ها"),("📈 بک‌تست","بک‌تست")],[("🔄 بررسی آپدیت","/update"),("🌐 پنل وب","وب")],[("🔌 تست اتصال","connection")]]
+        rows=rows or [[("📊 وضعیت","وضعیت"),("💰 کیف پول","کیف پول")],[("▶️ شروع","شروع"),("⏸ توقف","توقف")],[("📜 گزارش","گزارش"),("⚙️ تنظیمات","تنظیمات")],[("🏢 کسب‌وکار","کسب‌وکار"),("💳 پرداخت","درخواست پرداخت")],[("👥 ایجنت‌ها","ایجنت‌ها"),("🤖 مدل‌ها","مدل‌ها")],[("🛠 مهارت‌ها","مهارت‌ها"),("📈 بک‌تست","بک‌تست")],[("🔄 بررسی آپدیت","/update"),("🌐 پنل وب","وب")],[("🔌 تست اتصال","connection"),("💵 بودجه روزانه","budget")]]
         return api("sendMessage",{"chat_id":chat_id,"text":text[:3800],"reply_markup":{"inline_keyboard":[[{"text":label,"callback_data":value} for label,value in row] for row in rows]}})
     def settings_menu(chat_id):
         return send(chat_id,"تنظیمات GENESIS — کلیدها نمایش داده نمی‌شوند. برای کلیدهای حساس پنل وب از تونل SSH امن‌تر است.",[[("DeepSeek API","cfg:DEEPSEEK_API_KEY"),("Vibi API","cfg:VIBI_API_KEY")],[("مدل Vibi","cfg:VIBI_MODEL")],[("نرخ ورودی","cfg:VIBI_INPUT_RATE"),("نرخ خروجی","cfg:VIBI_OUTPUT_RATE")],[("DeepSeek","mode:deepseek"),("Vibi","mode:vibi"),("هر دو نوبتی","mode:alternate")],[("USDT BEP20","wallet:BSC"),("USDC Base","wallet:BASE")],[("بازگشت","/start")]])
@@ -98,6 +98,14 @@ def telegram(store,wake):
                     s=store.snapshot();w=s.get("workspace",{})
                     if t=="/start": pending=None
                     if t=="تنظیمات": pending=None;settings_menu(ch["id"]);continue
+                    if t=="budget":
+                        pending=None
+                        send(ch["id"],"بودجه روزانه (UTC): $"+str(s["daily_limit"]/1000000)+"\nمصرف امروز: $"+str(s["daily"]/1000000)+"\nسقف کل API: $"+str(s["api_limit"]/1000000),[[("۰٫۱ دلار","budget:0.1"),("۰٫۵ دلار","budget:0.5")],[("۱ دلار","budget:1"),("۲ دلار","budget:2")],[("مبلغ دلخواه","budget:custom"),("بازگشت","/start")]]);continue
+                    if t.startswith("budget:"):
+                        amount=t[7:]
+                        if amount=="custom":
+                            pending=("budget","");send(ch["id"],"بودجه روزانه را به دلار با ارقام انگلیسی وارد کنید (بیشتر از ۳ دلار نباشد).",[[("لغو","/start")]]);continue
+                        store.owner({"action":"budget_daily","amount":amount});send(ch["id"],"بودجه روزانه ذخیره شد: $"+amount);continue
                     if t.startswith("cfg:"):
                         k=t[4:]
                         if k not in FIELDS-{"TELEGRAM_ADMIN_ID","TELEGRAM_BOT_TOKEN"}:raise ValueError("invalid field")
@@ -113,6 +121,8 @@ def telegram(store,wake):
                                 try:api("deleteMessage",{"chat_id":ch["id"],"message_id":m["message_id"]})
                                 except Exception:pass
                             change(value,t)
+                        elif kind=="budget":store.owner({"action":"budget_daily","amount":t})
+                        elif kind=="verify":store.owner({"action":"invoice_verify","id":value,"tx":t})
                         else:store.owner({"action":"wallet_set","network":value,"address":t})
                         send(ch["id"],"تنظیم ذخیره شد.");continue
                     if t.startswith("mode:"):change("PROVIDER_MODE",t[5:]);out="حالت مدل ذخیره شد."
@@ -194,7 +204,21 @@ def telegram(store,wake):
                             out+="\nپیشنهاد #"+str(x["id"])+" "+x["title"]+"\n"+x["content"][:250]
                             buttons.append([("تأیید #"+str(x["id"]),"/accept "+str(x["id"])),("رد #"+str(x["id"]),"/reject "+str(x["id"]))])
                         buttons.append([("بازگشت","/start")]);send(ch["id"],out,buttons);continue
-                    elif t in ("کسب‌وکار","درخواست پرداخت"):
+                    elif t=="درخواست پرداخت":
+                        records=[x for x in w.get("records",[]) if x["kind"]=="invoice"][:10]
+                        buttons=[];lines=["فاکتورهای دریافت درآمد"]
+                        for x in records:
+                            lines.append("#"+str(x["id"])+" | "+x["title"]+" | "+x["status"])
+                            if x["status"]=="draft":buttons.append([("صدور فاکتور #"+str(x["id"]),"/invoice_issue "+str(x["id"]))])
+                            elif x["status"]=="issued":buttons.append([("متن پرداخت #"+str(x["id"]),"pay:"+str(x["id"])),("تأیید تراکنش","verify:"+str(x["id"]))])
+                        if not records:lines.append("هنوز فاکتوری پیشنهاد نشده است.")
+                        buttons.append([("بازگشت","/start")]);send(ch["id"],"\n".join(lines),buttons);continue
+                    elif t.startswith("pay:"):
+                        id=int(t[4:]);x=next(z for z in w["records"] if z["id"]==id and z["kind"]=="invoice" and z["status"]=="issued");b=x["body"]
+                        out="Invoice #"+str(id)+"\nAmount: "+str(Decimal(b["amount"])/1000000)+" "+b["token"]+"\nNetwork: "+b["network"]+"\nReceive address: "+b["address"]+"\nPlease send the transaction hash after payment.\n"+str(b.get("description",""))
+                    elif t.startswith("verify:"):
+                        id=int(t[7:]);pending=("verify",id);send(ch["id"],"شناسه تراکنش مربوط به همین فاکتور را ارسال کنید.",[[("لغو","/start")]]);continue
+                    elif t=="کسب‌وکار":
                         kinds=("business","order","product") if t=="کسب‌وکار" else ("invoice","topup")
                         out=json.dumps([x for x in w.get("records",[]) if x["kind"] in kinds][:10],ensure_ascii=False)
                     elif t=="تنظیمات":out=json.dumps(public(),ensure_ascii=False,indent=2)+"\n/set PROVIDER_MODE alternate\n/set VIBI_MODEL model-id\n/set VIBI_INPUT_RATE 0.5\n/set VIBI_OUTPUT_RATE 1.0\n/set VIBI_API_KEY key\n/set DEEPSEEK_API_KEY key\nقیمت‌ها نمونه هستند؛ قیمت واقعی حساب را وارد کنید. برای کلیدها پنل وب امن‌تر است.\n/wallet BSC 0x...\n/wallet_refresh\n/api_refresh"
