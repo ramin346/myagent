@@ -1,0 +1,121 @@
+"""Owner-controlled provider settings and Telegram console. No keys enter model context."""
+import os,json,threading,re,time
+from pathlib import Path
+from urllib.request import Request,urlopen
+from urllib.error import HTTPError
+from decimal import Decimal
+
+FIELDS={"DEEPSEEK_API_KEY","VIBI_API_KEY","VIBI_MODEL","VIBI_INPUT_RATE","VIBI_OUTPUT_RATE","PROVIDER_MODE","TELEGRAM_BOT_TOKEN","TELEGRAM_ADMIN_ID"}
+LOCK=threading.RLock()
+ROOT=Path(__file__).resolve().parent
+def settings():
+    with LOCK:
+        d={k:os.getenv(k,"") for k in FIELDS}
+        p=ROOT/".env"
+        if p.exists():
+            for line in p.read_text().splitlines():
+                k,sep,v=line.partition("=")
+                if sep and k in FIELDS:d[k]=v
+        return d
+def change(k,v):
+    if k not in FIELDS or not isinstance(v,str) or len(v)>500 or any(ord(c)<32 for c in v):raise ValueError("invalid setting")
+    if k=="PROVIDER_MODE" and v not in ("deepseek","vibi","alternate"):raise ValueError("invalid mode")
+    if k.endswith("_RATE"):
+        n=Decimal(v)
+        if not n.is_finite() or not 0<n<=100:raise ValueError("enter positive USD per million tokens")
+    if k=="VIBI_MODEL" and not re.fullmatch(r"[A-Za-z0-9_.:/-]{1,150}",v):raise ValueError("invalid model id")
+    if k=="TELEGRAM_ADMIN_ID" and not re.fullmatch(r"[1-9][0-9]{3,19}",v):raise ValueError("invalid user id")
+    if k=="TELEGRAM_BOT_TOKEN" and v and not re.fullmatch(r"[0-9]+:[A-Za-z0-9_-]+",v):raise ValueError("invalid bot token")
+    with LOCK:
+        p=ROOT/".env"; lines=p.read_text().splitlines() if p.exists() else []
+        lines=[x for x in lines if x.partition("=")[0]!=k]+[k+"="+v]
+        t=p.with_name(".env.tmp")
+        fd=os.open(t,os.O_WRONLY|os.O_CREAT|os.O_TRUNC,0o600)
+        with os.fdopen(fd,"w") as f:f.write("\n".join(lines)+"\n")
+        os.replace(t,p);os.chmod(p,0o600)
+def public():
+    d=settings()
+    return {k:(bool(v) if k.endswith("_KEY") or k.endswith("_TOKEN") else v) for k,v in d.items()}
+def call(url,key,payload=None,timeout=60):
+    try:
+        headers={"Content-Type":"application/json"}
+        if key:headers["Authorization"]="Bearer "+key
+        with urlopen(Request(url,data=None if payload is None else json.dumps(payload).encode(),headers=headers),timeout=timeout) as r:
+            raw=r.read(2000001)
+        if len(raw)>2000000:raise ValueError("provider response too large")
+        return json.loads(raw)
+    except HTTPError as e:raise RuntimeError("provider HTTP "+str(e.code)) from None
+    except Exception:raise RuntimeError("provider connection or response error") from None
+def models():
+    d=settings()
+    if not d["VIBI_API_KEY"]:raise ValueError("Vibi key missing")
+    r=call("https://api.vibi.top/v1/models",d["VIBI_API_KEY"])
+    return [x["id"] for x in r.get("data",[]) if isinstance(x,dict) and isinstance(x.get("id"),str)][:100]
+def route(index):
+    d=settings(); mode=d["PROVIDER_MODE"] or "deepseek"
+    use_vibi=mode=="vibi" or (mode=="alternate" and index%2==0)
+    if use_vibi:
+        if not d["VIBI_API_KEY"] or not d["VIBI_MODEL"]:raise ValueError("configure Vibi key and exact model")
+        rates=[Decimal(d[k]) for k in ("VIBI_INPUT_RATE","VIBI_OUTPUT_RATE")]
+        if any(not x.is_finite() or not 0<x<=100 for x in rates):raise ValueError("configure verified Vibi prices")
+        return ("vibi",d["VIBI_API_KEY"],d["VIBI_MODEL"],*rates)
+    if not d["DEEPSEEK_API_KEY"]:raise ValueError("DeepSeek key missing")
+    return ("deepseek",d["DEEPSEEK_API_KEY"],"deepseek-flash",Decimal("0.30"),Decimal("1.20"))
+def chat(route_,messages,max_out):
+    name,key,model,_,_=route_
+    if name=="deepseek":
+        return call("https://api.deepseek.com/chat/completions",key,{"model":model,"messages":messages,"max_tokens":max_out,"thinking":{"type":"disabled"},"response_format":{"type":"json_object"},"stream":False})
+    return call("https://api.vibi.top/v1/chat/completions",key,{"model":model,"messages":messages,"max_tokens":max_out,"stream":False})
+def telegram(store,wake):
+    d=settings();token=d["TELEGRAM_BOT_TOKEN"];admin=d["TELEGRAM_ADMIN_ID"]
+    if not token or not admin:return
+    def api(method,data):return call("https://api.telegram.org/bot"+token+"/"+method,None,data,35)
+    def send(chat_id,text):
+        api("sendMessage",{"chat_id":chat_id,"text":text[:3800],"reply_markup":{"keyboard":[["وضعیت","کیف پول"],["شروع","توقف"],["گزارش","تنظیمات"],["کسب‌وکار","درخواست پرداخت"],["ایجنت‌ها","مدل‌ها"]],"resize_keyboard":True}})
+    offset=None
+    while True:
+        try:
+            args={"timeout":20,"allowed_updates":["message"]}
+            if offset is not None:args["offset"]=offset
+            r=api("getUpdates",args)
+            for u in r.get("result",[]):
+                offset=u["update_id"]+1
+                m=u.get("message",{});ch=m.get("chat",{});uid=str(m.get("from",{}).get("id",""))
+                if ch.get("type")!="private" or uid!=admin or str(ch.get("id"))!=admin:continue
+                t=m.get("text","").strip()
+                if not t:continue
+                try:
+                    s=store.snapshot();w=s.get("workspace",{})
+                    if t in ("شروع","/run","توقف","/pause"):
+                        a="start" if t in ("شروع","/run") else "pause";out=str(store.owner({"action":a}))
+                        if a=="start":wake.set()
+                    elif t.startswith("/set "):
+                        # Telegram bot chats are not end-to-end encrypted. Best-effort delete.
+                        _,k,v=t.split(" ",2)
+                        if k not in FIELDS-{"TELEGRAM_ADMIN_ID","TELEGRAM_BOT_TOKEN"}:raise ValueError("setting not permitted here")
+                        if k.endswith("_KEY"):
+                            try:api("deleteMessage",{"chat_id":ch["id"],"message_id":m["message_id"]})
+                            except Exception:pass
+                        change(k,v);out="تنظیم ذخیره شد. کلیدها را در صورت افشا تعویض کنید."
+                    elif t=="مدل‌ها" or t=="/models":out="\n".join(models())
+                    elif t=="کیف پول":out=json.dumps({k:w.get(k) for k in ("wallet","wallet_network","wallet_balance","api_balance")},ensure_ascii=False,indent=2)
+                    elif t.startswith("/wallet "):
+                        _,net,addr=t.split(" ",2);out=str(store.owner({"action":"wallet_set","network":net,"address":addr}))
+                    elif t=="/wallet_refresh":out=str(store.owner({"action":"wallet_refresh"}))
+                    elif t=="/api_refresh":out=str(store.owner({"action":"api_refresh"}))
+                    elif t=="گزارش":out="\n".join(str(x["id"])+" "+x["title"]+" "+x["summary"][:200] for x in s["journal"][:10])
+                    elif t=="ایجنت‌ها":out=json.dumps(s["jobs"],ensure_ascii=False)
+                    elif t in ("کسب‌وکار","درخواست پرداخت"):
+                        kinds=("business","order","product") if t=="کسب‌وکار" else ("invoice","topup")
+                        out=json.dumps([x for x in w.get("records",[]) if x["kind"] in kinds][:10],ensure_ascii=False)
+                    elif t=="تنظیمات":out=json.dumps(public(),ensure_ascii=False,indent=2)+"\n/set PROVIDER_MODE alternate\n/set VIBI_MODEL model-id\n/set VIBI_INPUT_RATE 0.5\n/set VIBI_OUTPUT_RATE 1.0\n/set VIBI_API_KEY key\n/set DEEPSEEK_API_KEY key\nقیمت‌ها نمونه هستند؛ قیمت واقعی حساب را وارد کنید. برای کلیدها پنل وب امن‌تر است.\n/wallet BSC 0x...\n/wallet_refresh\n/api_refresh"
+                    elif t.startswith("/accept ") or t.startswith("/reject "):
+                        a,id=t[1:].split();out=str(store.owner({"action":a,"id":int(id)}))
+                    elif t.startswith("/invoice_issue "):
+                        out=str(store.owner({"action":"invoice_issue","id":int(t.split()[1])}))
+                    elif t.startswith("/invoice_verify "):
+                        _,id,tx=t.split();out=str(store.owner({"action":"invoice_verify","id":int(id),"tx":tx}))
+                    else:out="GENESIS | "+s["mode"]+"\nوضعیت: "+s["state"]+"\nدفتر مالی: "+str(s["balance"]/1e6)+" USD\nمصرف امروز: "+str(s["daily"]/1e6)+" USD\nچرخه‌ها: "+str(s["cycles"])
+                    send(ch["id"],out or "بدون رکورد")
+                except Exception:send(ch["id"],"خطا؛ تنظیمات و وضعیت را بررسی کنید.")
+        except Exception:time.sleep(5)
