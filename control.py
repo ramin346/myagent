@@ -100,11 +100,11 @@ def telegram(store,wake):
                     if t=="تنظیمات": pending=None;settings_menu(ch["id"]);continue
                     if t=="budget":
                         pending=None
-                        send(ch["id"],"بودجه روزانه (UTC): $"+str(s["daily_limit"]/1000000)+"\nمصرف امروز: $"+str(s["daily"]/1000000)+"\nسقف کل API: $"+str(s["api_limit"]/1000000),[[("۰٫۱ دلار","budget:0.1"),("۰٫۵ دلار","budget:0.5")],[("۱ دلار","budget:1"),("۲ دلار","budget:2")],[("مبلغ دلخواه","budget:custom"),("بازگشت","/start")]]);continue
+                        send(ch["id"],"بودجه روزانه (UTC): $"+str(s["daily_limit"]/1000000)+"\nمصرف امروز: $"+str(s["daily"]/1000000)+"\nسقف کل API: $"+str(s["api_limit"]/1000000),[[("۰٫۱ دلار","budget:0.1"),("۰٫۵ دلار","budget:0.5")],[("۱ دلار","budget:1"),("۲ دلار","budget:2")],[("مبلغ دلخواه روزانه","budget:custom"),("سقف کل API","budget:total")],[("بازگشت","/start")]]);continue
                     if t.startswith("budget:"):
                         amount=t[7:]
-                        if amount=="custom":
-                            pending=("budget","");send(ch["id"],"بودجه روزانه را به دلار با ارقام انگلیسی وارد کنید (بیشتر از ۳ دلار نباشد).",[[("لغو","/start")]]);continue
+                        if amount in ("custom","total"):
+                            pending=("budget_total" if amount=="total" else "budget","");send(ch["id"],("سقف کل API" if amount=="total" else "بودجه روزانه")+" را به دلار با ارقام انگلیسی وارد کنید (تا ۱۰۰۰۰ دلار).",[[("لغو","/start")]]);continue
                         store.owner({"action":"budget_daily","amount":amount});send(ch["id"],"بودجه روزانه ذخیره شد: $"+amount);continue
                     if t.startswith("cfg:"):
                         k=t[4:]
@@ -121,12 +121,12 @@ def telegram(store,wake):
                                 try:api("deleteMessage",{"chat_id":ch["id"],"message_id":m["message_id"]})
                                 except Exception:pass
                             change(value,t)
-                        elif kind=="budget":store.owner({"action":"budget_daily","amount":t})
+                        elif kind in ("budget","budget_total"):store.owner({"action":"budget_total" if kind=="budget_total" else "budget_daily","amount":t})
                         elif kind=="verify":store.owner({"action":"invoice_verify","id":value,"tx":t})
                         else:store.owner({"action":"wallet_set","network":value,"address":t})
                         send(ch["id"],"تنظیم ذخیره شد.");continue
                     if t.startswith("mode:"):change("PROVIDER_MODE",t[5:]);out="حالت مدل ذخیره شد."
-                    elif t=="وب":out="پنل وب: http://127.0.0.1:8765 از طریق تونل SSH"
+                    elif t=="وب":out="پنل وضعیت زنده: http://127.0.0.1:8765/status\nاز طریق تونل SSH به سرور متصل شوید. پنل مدیریت را بدون HTTPS روی اینترنت عمومی باز نکنید."
                     elif t in ("مهارت‌ها","بک‌تست"):out=json.dumps([x for x in w.get("records",[]) if x["kind"]==("skill" if t=="مهارت‌ها" else "backtest")][:10],ensure_ascii=False)
                     elif t=="/update":
                         import subprocess
@@ -139,6 +139,9 @@ def telegram(store,wake):
                         step(50,"بررسی نسخه منتشرشده");remote=check(["ls-remote","https://github.com/ramin346/myagent.git","refs/heads/main"]).split()[0]
                         step(100,"بررسی کامل شد")
                         out="نسخه به‌روز است." if head==remote else "نسخه جدید موجود است. برای نصب امن توسط مالک روی سرور: git pull --ff-only سپس python3 -m unittest -v و راه‌اندازی مجدد. نصب خودکار فعال نیست."
+                    elif t=="وضعیت":
+                        a=s.get("activity",{});last=s["journal"][0] if s["journal"] else {}
+                        out="GENESIS | "+s["state"]+"\nفعالیت: "+{"api":"در انتظار پاسخ مدل","search":"جست‌وجو","processing":"پردازش","checking":"بررسی بودجه","completed":"پایان چرخه","error":"خطا","waiting":"منتظر"}.get(a.get("phase"),"نامشخص")+"\n"+a.get("detail","")+"\nآخرین ثبت: "+last.get("title","—")+"\n"+last.get("summary","")[:350]+"\nمصرف امروز: $"+str(s["daily"]/1e6)+" / $"+str(s["daily_limit"]/1e6)+"\nمصرف کل: $"+str(s["api"]/1e6)+" / $"+str(s["api_limit"]/1e6)
                     elif t in ("شروع","/run","توقف","/pause"):
                         a="start" if t in ("شروع","/run") else "pause";out=str(store.owner({"action":a}))
                         if a=="start":wake.set()
