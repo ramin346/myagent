@@ -15,7 +15,7 @@ product: draft a digital product as text. No external publication.
 business: record a hypothesis, evaluation or business plan.
 customer: draft a response or order workflow; no external messages, personal details or actual customer claims.
 experience: store a reusable lesson with evidence.
-invoice: content is JSON text with amount (decimal USDC string) and description; owner issues after review.
+invoice: content is JSON text with amount (decimal stablecoin string) and description; owner issues after review.
 topup: content is JSON text with amount (USD decimal string) and reason; owner handles payment separately.
 backtest: content is JSON text with fast and slow integer moving-average windows; uses only owner-supplied historical closing prices, virtual funds.
 sleep: request an economic pause. No external actions. Only the owner can issue invoices, verify payments, set prices, approve drafts, pay providers, or change configuration. No self-modification, recursive agents, persistence changes, wallet signing or real trading.
@@ -23,6 +23,12 @@ sleep: request an economic pause. No external actions. Only the owner can issue 
 USDC = "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
 TRANSFER = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
 RPC = "https://mainnet.base.org"
+BSC_RPC = "https://bsc-dataseed.binance.org/"
+BSC_USDT = "0x55d398326f99059ff775485246999027b3197955"
+NETWORKS = {"BASE":("Base mainnet","native USDC",6),"BSC":("BNB Smart Chain","USDT BEP20",18)}
+def network(v):
+    if v not in NETWORKS: raise ValueError("network must be BASE or BSC")
+    return v
 ZERO = "0x" + "0"*40
 
 def stamp():
@@ -95,6 +101,41 @@ def verify_receipt(addr,amount,hash_,after):
     if len(hits)!=1: raise ValueError("no unique exact native USDC transfer")
     return {"tx":hash_,"log":hits[0],"block":height}
 
+def bsc_rpc(method,params):
+    r=request(BSC_RPC,{"jsonrpc":"2.0","id":1,"method":method,"params":params})
+    if "error" in r or "result" not in r: raise ValueError("BSC RPC unavailable")
+    return r["result"]
+
+def bsc_chain():
+    if int(bsc_rpc("eth_chainId",[]),16)!=56: raise ValueError("wrong BSC network")
+
+def bsc_balance(addr):
+    bsc_chain()
+    block=bsc_rpc("eth_getBlockByNumber",["finalized",False])
+    tag=block["number"]
+    bal=int(bsc_rpc("eth_call",[{"to":BSC_USDT,"data":"0x70a08231"+addr[2:].zfill(64)},tag]),16)
+    bnb=int(bsc_rpc("eth_getBalance",[addr,tag]),16)
+    return {"address":addr,"network":"BNB Smart Chain","usdt":str(Decimal(bal)/10**18),"bnb":str(Decimal(bnb)/10**18),"block":int(tag,16),"at":stamp()}
+
+def bsc_verify(addr,amount,hash_,after):
+    bsc_chain()
+    receipt=bsc_rpc("eth_getTransactionReceipt",[hash_])
+    if not receipt or receipt.get("status")!="0x1" or receipt.get("transactionHash","").lower()!=hash_: raise ValueError("transaction not successful")
+    height=int(receipt["blockNumber"],16)
+    final=bsc_rpc("eth_getBlockByNumber",["finalized",False])
+    if height<=after or height>int(final["number"],16): raise ValueError("payment predates invoice or not finalized")
+    block=bsc_rpc("eth_getBlockByNumber",[receipt["blockNumber"],False])
+    if block["hash"].lower()!=receipt["blockHash"].lower(): raise ValueError("noncanonical receipt")
+    recipient="0x"+addr[2:].zfill(64)
+    hits=[]
+    for log in receipt.get("logs",[]):
+        topics=log.get("topics",[])
+        if log.get("removed") or log.get("address","").lower()!=BSC_USDT or len(topics)!=3: continue
+        if topics[0].lower()==TRANSFER and topics[2].lower()==recipient and int(log["data"],16)==amount*10**12 and topics[1][-40:].lower() not in (addr[2:],ZERO[2:]):
+            hits.append(int(log["logIndex"],16))
+    if len(hits)!=1: raise ValueError("no unique exact USDT transfer")
+    return {"tx":hash_,"log":hits[0],"block":height,"network":"BSC"}
+
 def provider_balance(key):
     if not key: raise ValueError("DeepSeek key missing")
     r=request("https://api.deepseek.com/user/balance",headers={"Authorization":"Bearer "+key})
@@ -129,7 +170,7 @@ def update(c,r,status,body=None):
 
 def snapshot(c):
     ids=c.execute("SELECT id FROM module_records ORDER BY id DESC LIMIT 100").fetchall()
-    return {"records":[row(c,x[0]) for x in ids],"wallet":cfg(c,"wallet"),"wallet_balance":cfg(c,"wallet_balance"),"api_balance":cfg(c,"api_balance"),"sleep":cfg(c,"sleep"),"price_count":len(cfg(c,"prices",[]))}
+    return {"records":[row(c,x[0]) for x in ids],"wallet":cfg(c,"wallet"),"wallet_network":cfg(c,"wallet_network","BASE"),"wallet_balance":cfg(c,"wallet_balance"),"api_balance":cfg(c,"api_balance"),"sleep":cfg(c,"sleep"),"price_count":len(cfg(c,"prices",[]))}
 
 def context(c):
     rows=c.execute("SELECT id,kind,title,status,substr(body,1,400) AS excerpt FROM module_records ORDER BY id DESC LIMIT 5")
@@ -189,33 +230,37 @@ def owner(store,data,key):
     with store.db() as c:
         if store.check_dead(c): raise ValueError("experiment closed")
         addr=cfg(c,"wallet")
+        net=cfg(c,"wallet_network","BASE")
         r=row(c,data["id"]) if a in {"invoice_issue","invoice_verify","module_review","customer_status","business_status"} else None
     result=None
     if a=="wallet_refresh":
         if not addr: raise ValueError("configure wallet first")
-        result=wallet_balance(addr)
+        result=bsc_balance(addr) if net=="BSC" else wallet_balance(addr)
     elif a=="api_refresh": result=provider_balance(key)
     elif a=="invoice_issue":
         if not addr or r["kind"]!="invoice" or r["status"]!="draft": raise ValueError("wallet or draft missing")
-        chain(); result=int(rpc("eth_blockNumber",[]),16)
+        if net=="BSC": bsc_chain(); result=int(bsc_rpc("eth_blockNumber",[]),16)
+        else: chain(); result=int(rpc("eth_blockNumber",[]),16)
     elif a=="invoice_verify":
         if r["kind"]!="invoice" or r["status"]!="issued": raise ValueError("invoice not issued")
-        hash_=txhash(data["tx"]); result=verify_receipt(r["body"]["address"],r["body"]["amount"],hash_,r["body"]["after_block"])
+        hash_=txhash(data["tx"]); verifier=bsc_verify if r["body"].get("network_code")=="BSC" else verify_receipt
+        result=verifier(r["body"]["address"],r["body"]["amount"],hash_,r["body"]["after_block"])
     with store.db() as c:
         if store.check_dead(c): raise ValueError("experiment closed")
         if r and row(c,r["id"])!=r: raise ValueError("record changed; reload")
         if a=="wallet_set":
             new=address(data["address"])
             addr=cfg(c,"wallet")
-            if addr and new!=addr and c.execute("SELECT 1 FROM module_records WHERE kind='invoice' AND status IN ('issued','paid')").fetchone(): raise ValueError("wallet locked by invoice history")
-            save(c,"wallet",new); save(c,"wallet_balance",None)
+            newnet=network(data.get("network","BASE"))
+            if addr and (new!=addr or newnet!=cfg(c,"wallet_network","BASE")) and c.execute("SELECT 1 FROM module_records WHERE kind='invoice' AND status IN ('issued','paid')").fetchone(): raise ValueError("wallet locked by invoice history")
+            save(c,"wallet",new); save(c,"wallet_network",newnet); save(c,"wallet_balance",None)
         elif a=="wallet_refresh":
-            if cfg(c,"wallet")!=addr: raise ValueError("wallet changed")
+            if cfg(c,"wallet")!=addr or cfg(c,"wallet_network","BASE")!=net: raise ValueError("wallet changed")
             save(c,"wallet_balance",result)
         elif a=="api_refresh": save(c,"api_balance",result)
         elif a=="invoice_issue":
-            if cfg(c,"wallet")!=addr: raise ValueError("wallet changed")
-            body=dict(r["body"],address=addr,network="Base mainnet",token="native USDC",after_block=result)
+            if cfg(c,"wallet")!=addr or cfg(c,"wallet_network","BASE")!=net: raise ValueError("wallet changed")
+            body=dict(r["body"],address=addr,network=NETWORKS[net][0],token=NETWORKS[net][1],network_code=net,after_block=result)
             update(c,r,"issued",body)
         elif a=="invoice_verify":
             if c.execute("SELECT 1 FROM payment_refs WHERE tx=?",(result["tx"],)).fetchone(): raise ValueError("transaction already used")
@@ -224,7 +269,7 @@ def owner(store,data,key):
             update(c,r,"paid",dict(r["body"],payment=result))
             # USDC is tracked at nominal USD for this experimental ledger.
             # Do not record the same payment manually; this is not a price oracle.
-            store.entry(c,"income",r["body"]["amount"],"Verified USDC invoice #"+str(r["id"])+" "+result["tx"])
+            store.entry(c,"income",r["body"]["amount"],"Verified stablecoin invoice #"+str(r["id"])+" "+result["tx"])
         elif a=="module_review":
             if r["status"]!="draft" or r["kind"]=="invoice": raise ValueError("not a reviewable draft")
             decision=data.get("decision")
