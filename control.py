@@ -68,13 +68,14 @@ def chat(route_,messages,max_out):
     if name=="deepseek":
         return call("https://api.deepseek.com/chat/completions",key,{"model":model,"messages":messages,"max_tokens":max_out,"thinking":{"type":"disabled"},"response_format":{"type":"json_object"},"stream":False})
     return call("https://api.vibi.top/v1/chat/completions",key,{"model":model,"messages":messages,"max_tokens":max_out,"stream":False})
-def telegram(store,wake):
+def telegram(store,wake,engine=None):
     d=settings();token=d["TELEGRAM_BOT_TOKEN"];admin=d["TELEGRAM_ADMIN_ID"]
     if not token or not admin:return
     def api(method,data):return call("https://api.telegram.org/bot"+token+"/"+method,None,data,35)
     pending=None
+    update_offer=None
     def send(chat_id,text,rows=None):
-        rows=rows or [[("📊 وضعیت","وضعیت"),("💰 کیف پول","کیف پول")],[("▶️ شروع","شروع"),("⏸ توقف","توقف")],[("📜 گزارش","گزارش"),("⚙️ تنظیمات","تنظیمات")],[("🏢 کسب‌وکار","کسب‌وکار"),("💳 پرداخت","درخواست پرداخت")],[("👥 ایجنت‌ها","ایجنت‌ها"),("🤖 مدل‌ها","مدل‌ها")],[("🛠 مهارت‌ها","مهارت‌ها"),("📈 بک‌تست","بک‌تست")],[("🔄 بررسی آپدیت","/update"),("🌐 پنل وب","وب")],[("🔌 تست اتصال","connection"),("💵 بودجه روزانه","budget")]]
+        rows=rows or [[("📊 وضعیت","وضعیت"),("💰 کیف پول","کیف پول")],[("▶️ شروع","شروع"),("⏸ توقف","توقف")],[("📜 گزارش","گزارش"),("⚙️ تنظیمات","تنظیمات")],[("🏢 کسب‌وکار","کسب‌وکار"),("💳 پرداخت","درخواست پرداخت")],[("👥 ایجنت‌ها","ایجنت‌ها"),("🤖 مدل‌ها","مدل‌ها")],[("🛠 مهارت‌ها","مهارت‌ها"),("📈 بک‌تست","بک‌تست")],[("🔄 آپدیت ربات","/update"),("🌐 پنل وب","وب")],[("🔌 تست اتصال","connection"),("💵 بودجه روزانه","budget")],[("💾 بکاپ","/backup")]]
         return api("sendMessage",{"chat_id":chat_id,"text":text[:3800],"reply_markup":{"inline_keyboard":[[{"text":label,"callback_data":value} for label,value in row] for row in rows]}})
     def settings_menu(chat_id):
         return send(chat_id,"تنظیمات GENESIS — کلیدها نمایش داده نمی‌شوند. برای کلیدهای حساس پنل وب از تونل SSH امن‌تر است.",[[("DeepSeek API","cfg:DEEPSEEK_API_KEY"),("Vibi API","cfg:VIBI_API_KEY")],[("مدل Vibi","cfg:VIBI_MODEL")],[("نرخ ورودی","cfg:VIBI_INPUT_RATE"),("نرخ خروجی","cfg:VIBI_OUTPUT_RATE")],[("DeepSeek","mode:deepseek"),("Vibi","mode:vibi"),("هر دو نوبتی","mode:alternate")],[("USDT BEP20","wallet:BSC"),("USDC Base","wallet:BASE")],[("بازگشت","/start")]])
@@ -82,6 +83,16 @@ def telegram(store,wake):
     # Drop old queued commands on startup; never replay stale financial requests.
     try: api("deleteWebhook",{"drop_pending_updates":True})
     except Exception: return
+    marker=Path(store.path).resolve().parent/"update-complete.json"
+    if marker.is_file():
+        try:
+            result=json.loads(marker.read_text())
+            if str(result.get("chat_id"))==admin:
+                import maintenance
+                if maintenance.git("rev-parse","HEAD")==result.get("commit"):
+                    api("editMessageText",{"chat_id":result["chat_id"],"message_id":result["message_id"],"text":"✅ ۱۰۰٪ | نسخه جدید راه‌اندازی شد. ایجنت متوقف است؛ برای ادامه /run بزنید."})
+                    marker.unlink()
+        except Exception:pass
     while True:
         try:
             args={"timeout":20,"allowed_updates":["message","callback_query"]}
@@ -96,7 +107,7 @@ def telegram(store,wake):
                 if not t:continue
                 try:
                     s=store.snapshot();w=s.get("workspace",{})
-                    if t=="/start": pending=None
+                    if t=="/start": pending=None;update_offer=None
                     if t=="تنظیمات": pending=None;settings_menu(ch["id"]);continue
                     if t=="budget":
                         pending=None
@@ -128,17 +139,62 @@ def telegram(store,wake):
                     if t.startswith("mode:"):change("PROVIDER_MODE",t[5:]);out="حالت مدل ذخیره شد."
                     elif t=="وب":out="پنل وضعیت زنده: http://127.0.0.1:8765/status\nاز طریق تونل SSH به سرور متصل شوید. پنل مدیریت را بدون HTTPS روی اینترنت عمومی باز نکنید."
                     elif t in ("مهارت‌ها","بک‌تست"):out=json.dumps([x for x in w.get("records",[]) if x["kind"]==("skill" if t=="مهارت‌ها" else "backtest")][:10],ensure_ascii=False)
+                    elif t=="/backup":
+                        import maintenance
+                        pending=None
+                        files=maintenance.backups(store)
+                        lines=["بکاپ خصوصی روی سرور (بدون کلید API و توکن):",str(Path(store.path).resolve().parent/"backups")]
+                        lines.extend(x.name+" | "+str(round(x.stat().st_size/1024,1))+" KB" for x in files[:8])
+                        if not files:lines.append("هنوز بکاپی وجود ندارد.")
+                        send(ch["id"],"\n".join(lines),[[("ساخت بکاپ جدید","backup:create")],[("بازگشت","/start")]]);continue
+                    elif t=="backup:create":
+                        import maintenance
+                        progress=send(ch["id"],"در حال ساخت نسخه پشتیبان سازگار از SQLite...")
+                        try:
+                            path=maintenance.backup(store)
+                            api("editMessageText",{"chat_id":ch["id"],"message_id":progress["result"]["message_id"],"text":"✅ بکاپ ذخیره شد\n"+str(path)+"\n"+str(round(path.stat().st_size/1024,1))+" KB\nفایل شامل کلیدهای API نیست."})
+                        except Exception:
+                            api("editMessageText",{"chat_id":ch["id"],"message_id":progress["result"]["message_id"],"text":"❌ ساخت بکاپ ناموفق بود؛ فایل ناقص قابل استفاده نیست."})
+                        continue
                     elif t=="/update":
-                        import subprocess
-                        def check(args):
-                            return subprocess.check_output(["git","-C",str(ROOT)]+args,timeout=45,text=True,stderr=subprocess.DEVNULL).strip()
-                        progress=send(ch["id"],"بررسی نسخه: ۰٪")
-                        mid=progress["result"]["message_id"]
-                        def step(p,label):api("editMessageText",{"chat_id":ch["id"],"message_id":mid,"text":str(p)+"% | "+label})
-                        step(25,"بررسی نسخه نصب شده");head=check(["rev-parse","HEAD"])
-                        step(50,"بررسی نسخه منتشرشده");remote=check(["ls-remote","https://github.com/ramin346/myagent.git","refs/heads/main"]).split()[0]
-                        step(100,"بررسی کامل شد")
-                        out="نسخه به‌روز است." if head==remote else "نسخه جدید موجود است. برای نصب امن توسط مالک روی سرور: git pull --ff-only سپس python3 -m unittest -v و راه‌اندازی مجدد. نصب خودکار فعال نیست."
+                        import maintenance
+                        pending=None;update_offer=None
+                        p=send(ch["id"],"۰٪ | بررسی نسخه GitHub")
+                        mid=p["result"]["message_id"]
+                        try:
+                            head,remote=maintenance.candidate()
+                            if head==remote:
+                                text="۱۰۰٪ | نسخه نصب‌شده به‌روز است: "+head[:12];rows=[[{"text":"بازگشت","callback_data":"/start"}]]
+                            else:
+                                update_offer=(remote,time.monotonic()+300)
+                                text="نسخه جدید موجود است.\n"+head[:12]+" → "+remote[:12]+"\nبا تأیید شما فعالیت اقتصادی متوقف می‌شود، بکاپ گرفته می‌شود، تست‌ها اجرا می‌شوند و سرویس راه‌اندازی مجدد می‌شود."
+                                rows=[[{"text":"تأیید نصب نسخه جدید","callback_data":"update:confirm"},{"text":"لغو","callback_data":"/start"}]]
+                            api("editMessageText",{"chat_id":ch["id"],"message_id":mid,"text":text,"reply_markup":{"inline_keyboard":rows}})
+                        except Exception:
+                            api("editMessageText",{"chat_id":ch["id"],"message_id":mid,"text":"❌ بررسی GitHub ناموفق بود."})
+                        continue
+                    elif t=="update:confirm":
+                        import maintenance
+                        offer=update_offer;update_offer=None
+                        if not offer or time.monotonic()>offer[1] or engine is None:
+                            send(ch["id"],"درخواست منقضی شده؛ دوباره /update بزنید.");continue
+                        p=send(ch["id"],"۰٪ | شروع نصب")
+                        mid=p["result"]["message_id"]
+                        def step(percent,label):
+                            try:api("editMessageText",{"chat_id":ch["id"],"message_id":mid,"text":str(percent)+"% | "+label})
+                            except Exception:pass
+                        try:
+                            installed=maintenance.install(store,engine,offer[0],step)
+                            if not installed:step(100,"نسخه به‌روز است");continue
+                            store.control("pause")
+                            # Acknowledge installation before systemd restarts; no model can invoke this path.
+                            marker=Path(store.path).resolve().parent/"update-complete.json"
+                            marker.write_text(json.dumps({"chat_id":ch["id"],"message_id":mid,"commit":offer[0]}))
+                            os.chmod(marker,0o600)
+                            os._exit(0)
+                        except Exception as e:
+                            step(0,"❌ نصب متوقف شد: "+str(e)[:180]+" | وضعیت نسخه و بکاپ را بررسی کنید. برای ادامه فعالیت /run بزنید.")
+                        continue
                     elif t=="وضعیت":
                         a=s.get("activity",{});last=s["journal"][0] if s["journal"] else {}
                         out="GENESIS | "+s["state"]+"\nفعالیت: "+{"api":"در انتظار پاسخ مدل","search":"جست‌وجو","processing":"پردازش","checking":"بررسی بودجه","completed":"پایان چرخه","error":"خطا","waiting":"منتظر"}.get(a.get("phase"),"نامشخص")+"\n"+a.get("detail","")+"\nآخرین ثبت: "+last.get("title","—")+"\n"+last.get("summary","")[:350]+"\nمصرف امروز: $"+str(s["daily"]/1e6)+" / $"+str(s["daily_limit"]/1e6)+"\nمصرف کل: $"+str(s["api"]/1e6)+" / $"+str(s["api_limit"]/1e6)
