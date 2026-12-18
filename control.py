@@ -74,7 +74,7 @@ def telegram(store,wake):
     def api(method,data):return call("https://api.telegram.org/bot"+token+"/"+method,None,data,35)
     pending=None
     def send(chat_id,text,rows=None):
-        rows=rows or [[("📊 وضعیت","وضعیت"),("💰 کیف پول","کیف پول")],[("▶️ شروع","شروع"),("⏸ توقف","توقف")],[("📜 گزارش","گزارش"),("⚙️ تنظیمات","تنظیمات")],[("🏢 کسب‌وکار","کسب‌وکار"),("💳 پرداخت","درخواست پرداخت")],[("👥 ایجنت‌ها","ایجنت‌ها"),("🤖 مدل‌ها","مدل‌ها")],[("🛠 مهارت‌ها","مهارت‌ها"),("📈 بک‌تست","بک‌تست")],[("🔄 بررسی آپدیت","/update"),("🌐 پنل وب","وب")]]
+        rows=rows or [[("📊 وضعیت","وضعیت"),("💰 کیف پول","کیف پول")],[("▶️ شروع","شروع"),("⏸ توقف","توقف")],[("📜 گزارش","گزارش"),("⚙️ تنظیمات","تنظیمات")],[("🏢 کسب‌وکار","کسب‌وکار"),("💳 پرداخت","درخواست پرداخت")],[("👥 ایجنت‌ها","ایجنت‌ها"),("🤖 مدل‌ها","مدل‌ها")],[("🛠 مهارت‌ها","مهارت‌ها"),("📈 بک‌تست","بک‌تست")],[("🔄 بررسی آپدیت","/update"),("🌐 پنل وب","وب")],[("🔌 تست اتصال","connection")]]
         return api("sendMessage",{"chat_id":chat_id,"text":text[:3800],"reply_markup":{"inline_keyboard":[[{"text":label,"callback_data":value} for label,value in row] for row in rows]}})
     def settings_menu(chat_id):
         return send(chat_id,"تنظیمات GENESIS — کلیدها نمایش داده نمی‌شوند. برای کلیدهای حساس پنل وب از تونل SSH امن‌تر است.",[[("DeepSeek API","cfg:DEEPSEEK_API_KEY"),("Vibi API","cfg:VIBI_API_KEY")],[("مدل Vibi","cfg:VIBI_MODEL")],[("نرخ ورودی","cfg:VIBI_INPUT_RATE"),("نرخ خروجی","cfg:VIBI_OUTPUT_RATE")],[("DeepSeek","mode:deepseek"),("Vibi","mode:vibi"),("هر دو نوبتی","mode:alternate")],[("USDT BEP20","wallet:BSC"),("USDC Base","wallet:BASE")],[("بازگشت","/start")]])
@@ -140,6 +140,28 @@ def telegram(store,wake):
                             try:api("deleteMessage",{"chat_id":ch["id"],"message_id":m["message_id"]})
                             except Exception:pass
                         change(k,v);out="تنظیم ذخیره شد. کلیدها را در صورت افشا تعویض کنید."
+                    elif t=="connection":
+                        send(ch["id"],"تست دسترسی API بدون ارسال درخواست تولید متن. این تست پاسخ‌گویی خود مدل را تضمین نمی‌کند.",[[("تست DeepSeek","test:deepseek"),("تست Vibi","test:vibi")],[("تست هر دو","test:both")],[("بازگشت","/start")]]);continue
+                    elif t in ("test:deepseek","test:vibi","test:both"):
+                        d=settings(); names=["deepseek","vibi"] if t=="test:both" else [t.split(":")[1]]
+                        p=send(ch["id"],"در حال بررسی اتصال...")
+                        results=[]
+                        for name in names:
+                            key=d["DEEPSEEK_API_KEY" if name=="deepseek" else "VIBI_API_KEY"]
+                            label="DeepSeek" if name=="deepseek" else "Vibi"
+                            if not key:results.append(label+": کلید تنظیم نشده");continue
+                            begin=time.monotonic()
+                            try:
+                                url="https://api.deepseek.com/models" if name=="deepseek" else "https://api.vibi.top/v1/models"
+                                response=call(url,key,timeout=15)
+                                data=response.get("data")
+                                if not isinstance(data,list):raise ValueError("unexpected response")
+                                model="deepseek-flash" if name=="deepseek" else d["VIBI_MODEL"]
+                                found=any(isinstance(x,dict) and x.get("id")==model for x in data)
+                                results.append("✅ "+label+" | "+str(round((time.monotonic()-begin)*1000))+" ms | "+str(len(data))+" مدل\n"+("مدل انتخابی در فهرست است" if found else "مدل انتخابی در فهرست نیست یا تنظیم نشده"))
+                            except RuntimeError as e:results.append("❌ "+label+" | "+str(e))
+                            except Exception:results.append("❌ "+label+" | پاسخ نامعتبر")
+                        api("editMessageText",{"chat_id":ch["id"],"message_id":p["result"]["message_id"],"text":"نتیجه تست دسترسی (بدون تولید متن)\n\n"+"\n\n".join(results),"reply_markup":{"inline_keyboard":[[{"text":"تست مجدد","callback_data":t}],[{"text":"بازگشت","callback_data":"/start"}]]}});continue
                     elif t=="مدل‌ها" or t=="/models":
                         d=settings()
                         out="مدل DeepSeek: deepseek-flash\nمدل Vibi: "+(d["VIBI_MODEL"] or "تنظیم نشده")+"\nحالت: "+(d["PROVIDER_MODE"] or "deepseek")
