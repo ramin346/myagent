@@ -134,7 +134,7 @@ def snapshot(c):
 def context(c):
     rows=c.execute("SELECT id,kind,title,status,substr(body,1,400) AS excerpt FROM module_records ORDER BY id DESC LIMIT 5")
     memory=c.execute("SELECT id,title,substr(body,1,500) AS excerpt FROM module_records WHERE kind='experience' ORDER BY id DESC LIMIT 3")
-    return {"workspace":[dict(x) for x in rows],"lessons":[dict(x) for x in memory],"wallet_configured":bool(cfg(c,"wallet")),"provider_balance":cfg(c,"api_balance"),"price_count":len(cfg(c,"prices",[]))}
+    return {"workspace":[dict(x) for x in rows],"lessons":[dict(x) for x in memory],"wallet_configured":bool(cfg(c,"wallet")),"public_wallet_balance_snapshot":cfg(c,"wallet_balance"),"provider_balance":cfg(c,"api_balance"),"price_count":len(cfg(c,"prices",[]))}
 
 def prices(text):
     if len(text)>12000: raise ValueError("price input too large")
@@ -178,7 +178,7 @@ def model_action(c,r):
         save(c,"sleep",{"reason":raw,"at":stamp()}); status="recorded"
     return add(c,a,title,body,status)
 
-OWNER_ACTIONS={"wallet_set","wallet_refresh","api_refresh","invoice_issue","invoice_verify","module_review","customer_status","prices_set"}
+OWNER_ACTIONS={"wallet_set","wallet_refresh","api_refresh","invoice_issue","invoice_verify","module_review","customer_status","prices_set","order_create","business_status"}
 
 def owner(store,data,key):
     a=data.get("action")
@@ -189,7 +189,7 @@ def owner(store,data,key):
     with store.db() as c:
         if store.check_dead(c): raise ValueError("experiment closed")
         addr=cfg(c,"wallet")
-        r=row(c,data["id"]) if a in {"invoice_issue","invoice_verify","module_review","customer_status"} else None
+        r=row(c,data["id"]) if a in {"invoice_issue","invoice_verify","module_review","customer_status","business_status"} else None
     result=None
     if a=="wallet_refresh":
         if not addr: raise ValueError("configure wallet first")
@@ -206,6 +206,7 @@ def owner(store,data,key):
         if r and row(c,r["id"])!=r: raise ValueError("record changed; reload")
         if a=="wallet_set":
             new=address(data["address"])
+            addr=cfg(c,"wallet")
             if addr and new!=addr and c.execute("SELECT 1 FROM module_records WHERE kind='invoice' AND status IN ('issued','paid')").fetchone(): raise ValueError("wallet locked by invoice history")
             save(c,"wallet",new); save(c,"wallet_balance",None)
         elif a=="wallet_refresh":
@@ -218,6 +219,7 @@ def owner(store,data,key):
             update(c,r,"issued",body)
         elif a=="invoice_verify":
             if c.execute("SELECT 1 FROM payment_refs WHERE tx=?",(result["tx"],)).fetchone(): raise ValueError("transaction already used")
+            if c.execute("SELECT 1 FROM ledger WHERE kind=\'income\' AND instr(lower(detail),?)>0",(result["tx"],)).fetchone(): raise ValueError("transaction already appears in ledger")
             c.execute("INSERT INTO payment_refs VALUES (?,?)",(result["tx"],r["id"]))
             update(c,r,"paid",dict(r["body"],payment=result))
             # USDC is tracked at nominal USD for this experimental ledger.
@@ -228,8 +230,16 @@ def owner(store,data,key):
             decision=data.get("decision")
             if decision not in ("approved","rejected"): raise ValueError("invalid review")
             update(c,r,decision)
+        elif a=="order_create":
+            ref=string(data["reference"],80)
+            if not re.fullmatch(r"[A-Za-z0-9_-]+",ref): raise ValueError("use a non-personal order reference")
+            if c.execute("SELECT 1 FROM module_records WHERE kind='order' AND title=?",(ref,)).fetchone(): raise ValueError("duplicate order reference")
+            add(c,"order",ref,{"description":string(data["description"],500)},"open")
         elif a=="customer_status":
-            if r["kind"]!="customer" or data.get("status") not in ("open","resolved","cancelled"): raise ValueError("invalid customer status")
+            if r["kind"] not in ("customer","order") or data.get("status") not in ("open","resolved","cancelled"): raise ValueError("invalid customer status")
+            update(c,r,data["status"])
+        elif a=="business_status":
+            if r["kind"]!="business" or data.get("status") not in ("testing","active","archived"): raise ValueError("invalid business status")
             update(c,r,data["status"])
         elif a=="prices_set": save(c,"prices",prices(string(data["prices"],12000)))
         store.event(c,"system","Workspace: "+a,"Owner action; no outgoing payment.")
