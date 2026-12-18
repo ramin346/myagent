@@ -50,7 +50,9 @@ def models():
     d=settings()
     if not d["VIBI_API_KEY"]:raise ValueError("Vibi key missing")
     r=call("https://api.vibi.top/v1/models",d["VIBI_API_KEY"])
-    return [x["id"] for x in r.get("data",[]) if isinstance(x,dict) and isinstance(x.get("id"),str)][:100]
+    data=r.get("data")
+    if not isinstance(data,list):raise ValueError("Vibi model list format unsupported")
+    return [x["id"] for x in data if isinstance(x,dict) and isinstance(x.get("id"),str)][:100]
 def route(index):
     d=settings(); mode=d["PROVIDER_MODE"] or "deepseek"
     use_vibi=mode=="vibi" or (mode=="alternate" and index%2==0)
@@ -138,14 +140,38 @@ def telegram(store,wake):
                             try:api("deleteMessage",{"chat_id":ch["id"],"message_id":m["message_id"]})
                             except Exception:pass
                         change(k,v);out="تنظیم ذخیره شد. کلیدها را در صورت افشا تعویض کنید."
-                    elif t=="مدل‌ها" or t=="/models":out="\n".join(models())
+                    elif t=="مدل‌ها" or t=="/models":
+                        d=settings()
+                        out="مدل DeepSeek: deepseek-flash\nمدل Vibi: "+(d["VIBI_MODEL"] or "تنظیم نشده")+"\nحالت: "+(d["PROVIDER_MODE"] or "deepseek")
+                        if not d["VIBI_API_KEY"]:out+="\nابتدا کلید Vibi را از تنظیمات ثبت کنید."
+                        else:
+                            try:
+                                ids=models()
+                                out+="\n\nمدل‌های موجود:\n"+("\n".join(ids) if ids else "فهرست خالی است؛ شناسه دقیق مدل را از پنل Vibi وارد کنید.")
+                            except RuntimeError as e:
+                                msg=str(e)
+                                hints={"provider HTTP 401":"کلید Vibi نامعتبر است یا مجوز ندارد (401).","provider HTTP 403":"دسترسی به فهرست مدل‌ها مجاز نیست (403).","provider HTTP 404":"مسیر /v1/models در Vibi یافت نشد (404). شناسه مدل را از پنل Vibi وارد کنید.","provider HTTP 429":"محدودیت درخواست یا اعتبار حساب (429)."}
+                                out+="\n\n"+hints.get(msg,msg)
+                            except ValueError:out+="\nفرمت فهرست مدل‌های Vibi پشتیبانی نمی‌شود؛ شناسه مدل را دستی وارد کنید."
+                        send(ch["id"],out,[[("تنظیم کلید Vibi","cfg:VIBI_API_KEY"),("تنظیم مدل","cfg:VIBI_MODEL")],[("بازگشت","/start")]]);continue
                     elif t=="کیف پول":out=json.dumps({k:w.get(k) for k in ("wallet","wallet_network","wallet_balance","api_balance")},ensure_ascii=False,indent=2)
                     elif t.startswith("/wallet "):
                         _,net,addr=t.split(" ",2);out=str(store.owner({"action":"wallet_set","network":net,"address":addr}))
                     elif t=="/wallet_refresh":out=str(store.owner({"action":"wallet_refresh"}))
                     elif t=="/api_refresh":out=str(store.owner({"action":"api_refresh"}))
                     elif t=="گزارش":out="\n".join(str(x["id"])+" "+x["title"]+" "+x["summary"][:200] for x in s["journal"][:10])
-                    elif t=="ایجنت‌ها":out=json.dumps(s["jobs"],ensure_ascii=False)
+                    elif t=="ایجنت‌ها":
+                        labels={"queued":"در صف","running":"در حال اجرا","done":"انجام‌شده","interrupted":"متوقف‌شده"}
+                        jobs=s["jobs"]
+                        out="ایجنت اصلی: GENESIS\nوضعیت: "+{"running":"فعال","paused":"متوقف","closed":"پایان‌یافته"}.get(s["state"],s["state"])+"\nوظایف تخصصی: "+str(len(jobs))
+                        if not jobs:out+="\nهنوز هیچ وظیفه تخصصی ایجاد نشده است."
+                        else:out+="\n"+"\n".join("#"+str(j["id"])+" | "+labels.get(j["status"],j["status"])+"\n"+j["task"][:300] for j in jobs[:8])
+                        proposals=[x for x in s["journal"] if x["kind"]=="specialist" and x["status"]=="pending"]
+                        buttons=[]
+                        for x in proposals[:5]:
+                            out+="\nپیشنهاد #"+str(x["id"])+" "+x["title"]+"\n"+x["content"][:250]
+                            buttons.append([("تأیید #"+str(x["id"]),"/accept "+str(x["id"])),("رد #"+str(x["id"]),"/reject "+str(x["id"]))])
+                        buttons.append([("بازگشت","/start")]);send(ch["id"],out,buttons);continue
                     elif t in ("کسب‌وکار","درخواست پرداخت"):
                         kinds=("business","order","product") if t=="کسب‌وکار" else ("invoice","topup")
                         out=json.dumps([x for x in w.get("records",[]) if x["kind"] in kinds][:10],ensure_ascii=False)
