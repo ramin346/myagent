@@ -292,7 +292,7 @@ def owner(store,data,key):
 
 def pause_reason(c,store):
     if store.funds(c)<=100000: return "Available ledger funds at or below $0.10; review required"
-    if store.spend(c)>=2995000: return "Lifetime API limit nearly reached"
+    if store.spend(c)>=store.api_limit(c): return "Lifetime API limit reached"
     if store.spend(c,True)>=store.daily_limit(c): return "Daily API budget nearly exhausted"
     info=cfg(c,"api_balance")
     if __import__("control").settings().get("PROVIDER_MODE") not in ("vibi","alternate") and info and info.get("available") is False: return "Provider reported insufficient API credit; refresh after owner review"
